@@ -428,5 +428,73 @@ router.post('/employer/create-profile', async (req, res) => {
     }
 });
 
+// Permanently Delete User Account (Self-Service - Website / Mobile / Play Store Compliance)
+router.post('/delete-account', async (req, res) => {
+    const { email, password } = req.body || {};
+
+    let tokenUser = null;
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+        try {
+            const jwtSecret = process.env.JWT_SECRET || 'job_portal_super_secret_jwt_key_2026';
+            tokenUser = jwt.verify(authHeader.split(' ')[1], jwtSecret);
+        } catch (e) {}
+    }
+
+    const targetEmail = (email || tokenUser?.email || '').trim();
+    if (!targetEmail && !tokenUser?.id) {
+        return res.status(400).json({ message: 'Registered email address is required.' });
+    }
+    if (!password) {
+        return res.status(400).json({ message: 'Please enter your current password to confirm account deletion.' });
+    }
+
+    const lookupQuery = targetEmail
+        ? 'SELECT * FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?))'
+        : 'SELECT * FROM users WHERE id = ?';
+    const lookupParam = targetEmail ? [targetEmail] : [tokenUser.id];
+
+    db.get(lookupQuery, lookupParam, async (err, user) => {
+        if (err) {
+            return res.status(500).json({ message: 'Database error while verifying account.' });
+        }
+        if (!user) {
+            return res.status(404).json({ message: 'No account found with that email address.' });
+        }
+        if (user.role === 'admin') {
+            return res.status(403).json({ message: 'Administrator accounts cannot be deleted via self-service.' });
+        }
+
+        const isMatch = await bcrypt.compare(password, user.password);
+        if (!isMatch) {
+            return res.status(401).json({ message: 'Incorrect password. Please try again.' });
+        }
+
+        const uid = user.id;
+        const userEmail = user.email;
+
+        // Clean up user-owned records safely
+        db.run('DELETE FROM notifications WHERE userId = ? OR user_id = ?', [uid, uid], () => {});
+        db.run('DELETE FROM saved_jobs WHERE userId = ? OR user_id = ?', [uid, uid], () => {});
+        db.run('DELETE FROM applications WHERE userId = ? OR user_id = ? OR candidateEmail = ?', [uid, uid, userEmail], () => {});
+        db.run('DELETE FROM candidate_profiles WHERE userId = ? OR user_id = ? OR email = ?', [uid, uid, userEmail], () => {});
+        db.run('DELETE FROM subscriptions WHERE userId = ? OR userEmail = ?', [uid, userEmail], () => {});
+        if (user.role === 'company') {
+            db.run('DELETE FROM employers WHERE employer_id = ? OR email = ?', [String(uid), userEmail], () => {});
+            db.run('DELETE FROM jobs WHERE employer_id = ? OR company_id = ?', [String(uid), String(uid)], () => {});
+        }
+
+        db.run('DELETE FROM users WHERE id = ?', [uid], function (delErr) {
+            if (delErr) {
+                return res.status(500).json({ message: 'Failed to delete account. Please try again or contact support.' });
+            }
+            res.json({
+                success: true,
+                message: 'Your account and associated personal data have been permanently deleted.'
+            });
+        });
+    });
+});
+
 module.exports = router;
 
